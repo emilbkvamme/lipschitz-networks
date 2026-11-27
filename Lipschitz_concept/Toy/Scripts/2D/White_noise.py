@@ -1,0 +1,445 @@
+# GOAL: The same study as Sine_noise.py, with white noise instead of sine waves: an independent random number at
+# every training point, so the noise has all frequencies at once. Does the Lipschitz bound smooth it out and recover
+# the Gaussian, and how does that compare with the unconstrained network?
+#
+# HOW:
+#   The same Gaussian, training points (same seed), networks and training as Sine_noise.py, so the two can be compared.
+#   The noise: a Gaussian random number at every training point, with about the same rms as the sine noise (10% of
+#       the peak). It only exists at the training points, so the noise removed is measured there, the noisy data is
+#       shown as points, and its spectrum comes from a Fourier sum over the points.
+#   Scan over L from 0.1 to 1000 L_true: following the noise from one point to the next needs very steep slopes
+#       (fitting every noisy point exactly needs about 670 L_true), so the scan goes much higher than for the sine noise.
+
+# PLOTS: in Plots/2D/White_noise: the data, the fits with their spectra, and MSE/MAE/FWHM/noise removed against L
+
+#======= IMPORTS =======
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+import matplotlib
+matplotlib.use("Agg")              # no windows: the figures are only saved to files
+from matplotlib import pyplot as plt
+from scipy.spatial import cKDTree
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))   # the Toy folder
+from Toy_utils import REPORT_STYLE, noise_removed, plot_dir, results_dir, save_results, load_results
+from Toy_nd_utils import (gaussian_nd, isotropic_cov, isotropic_lipschitz_constant, make_grid, radial_spectrum,
+                          central_line, fwhm_equivalent, train_many)
+
+#======= SETTINGS =======
+QUICK = "--quick" in sys.argv      # python White_noise.py --quick: fewer points, short training, only to check that everything runs
+LOAD_SAVED = True                  # True: use the saved networks if they were trained on the same data and settings
+NETWORKS_FILE = os.path.join(results_dir("2D", "White_noise"), "L_scan_quick.pkl" if QUICK else "L_scan.pkl")
+
+# The Gaussian: round, sigma = 1, in the box [-4, 4)^2, as in Sine_noise.py
+DIM = 2
+SIGMA = 1.0
+MEAN = np.zeros(DIM)
+COV = isotropic_cov(SIGMA, DIM)
+HALF_WIDTH = 4.0
+LENGTH = 2 * HALF_WIDTH            # side of the box
+PEAK = float(gaussian_nd(MEAN, MEAN, COV))
+L_TRUE = isotropic_lipschitz_constant(SIGMA, DIM)   # the same in the l1 and l2 norm for a round Gaussian
+
+# The data: random training points, and a periodic grid (endpoint=False) for evaluation and Fourier spectra
+N_TRAIN = 2000 if QUICK else 10000   # the same points as in Sine_noise.py (same number and seed)
+N_GRID = 64 if QUICK else 200        # grid points per axis
+SAMPLE_SEED = 0                      # the training points
+NOISE_SEED = 42                      # the noise
+
+# The white noise: an independent Gaussian random number at every training point, with about the same rms as the
+# sine noise (10% of the peak)
+NOISE_STD = 0.1 * PEAK
+
+# The networks, as in Sine_noise.py
+INPUT_NORM = "l2"                  # in the l2 norm a round Gaussian is treated the same in every direction
+HIDDEN_DIM, N_GROUPS, DEPTH = 64, 8, 5
+LEARNING_RATE = 3e-3
+SEEDS = [0, 1] if QUICK else [0, 1, 2]
+# The L scan, from 0.1 L_true up to where the networks can follow the noise from point to point (fitting every noisy
+# point exactly needs about 670 L_true, see check_noise). Steps of a quarter decade, as in Sine_noise.py, so the
+# L values up to 31.6 L_true are the same as there, and 1 is included.
+L_RATIOS = np.logspace(-1, 3, 3 if QUICK else 17)
+# Training until converged (see train_until_converged in Toy_utils), the same as in Sine_noise.py
+CONVERGENCE = (dict(check_every=50, rel_tol=1e-3, patience=1, n_halvings=1, max_steps=300) if QUICK else
+               dict(check_every=500, rel_tol=1e-3, patience=2, n_halvings=6, max_steps=200000))
+
+# Where to train, as in Sine_noise.py: several networks share the GPU, every process needs its own CPU core
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+N_WORKERS = 8 if DEVICE == "cuda" else None     # None: all CPU cores but one
+
+# The plots, in the same format as Sine_noise.py
+PLOT_DIR = plot_dir("2D", "White_noise")
+L_RATIOS_SHOW = [0.3, 1, 10, 100]  # the networks shown in the fits (the nearest L in the scan): up to where they copy the noise
+K_MAX_SHOWN = 50                   # highest |k| in the spectra (the noise has all |k|; the points are 0.04 apart on average)
+STRIP_HALF_WIDTH = 0.05            # the noisy training points with |x_2| < this are shown along the cut at x_2 = 0
+# The measures of the L scan: name -> (y label, file name, logarithmic y axis)
+MEASURES = {"MSE": ("MSE", "white_noise_mse_vs_L.pdf", True),
+            "MAE": ("MAE", "white_noise_mae_vs_L.pdf", True),
+            "FWHM": (r"$\mathrm{FWHM} / \mathrm{FWHM}_\mathrm{true}$", "white_noise_fwhm_vs_L.pdf", True),
+            "removed": ("Noise removed (%)", "white_noise_removed_vs_L.pdf", False)}
+# The MAE spans only about one decade: its labelled ticks are set by hand (only those inside the axis are shown)
+MAE_Y_TICKS = [0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05]
+# The scan plots sit side by side in the report: a fixed size and margins, the legend under the axes in two columns
+SCAN_SIZE = (3.1, 3.5)
+SCAN_MARGINS = dict(left=0.26, right=0.96, top=0.970, bottom=0.330)
+SCAN_LEGEND = dict(loc="upper center", bbox_to_anchor=((0.5 - 0.26) / (0.96 - 0.26), -0.2), ncol=2,
+                   handlelength=1.4, columnspacing=0.8, handletextpad=0.4)
+C_TRUE, C_MUTED, C_REF = "#1f1f1f", "#6b6a66", "#9a9893"
+C_NET, C_NOISE, C_DATA = "tab:orange", "tab:orange", "grey"
+
+#======= DATA =======
+def make_data():
+    """
+    The data as a dictionary:
+        X_train, clean_train, noise_train, noisy_train: N_TRAIN random points in the box and the values there,
+        axes, X_grid, clean_grid: the periodic evaluation grid and the clean Gaussian there.
+    The white noise is a random number at every training point and does not exist anywhere else (no noise on the grid).
+    """
+    rng = np.random.default_rng(SAMPLE_SEED)
+    X_train = rng.uniform(-HALF_WIDTH, HALF_WIDTH, size=(N_TRAIN, DIM))
+    axes, X_grid = make_grid(HALF_WIDTH, N_GRID, DIM, endpoint=False)
+    noise_rng = np.random.default_rng(NOISE_SEED)
+
+    data = {}
+    data["X_train"] = X_train
+    data["clean_train"] = gaussian_nd(X_train, MEAN, COV)
+    data["noise_train"] = NOISE_STD * noise_rng.standard_normal(N_TRAIN)
+    data["noisy_train"] = data["clean_train"] + data["noise_train"]
+    data["axes"] = axes
+    data["X_grid"] = X_grid
+    data["clean_grid"] = gaussian_nd(X_grid, MEAN, COV)
+    return data
+
+
+def check_noise(data):
+    """
+    Prints the noise level, and the L needed to fit the noisy training points exactly: the steepest slope between a
+    point and its 10 nearest neighbours (l2 distance, the norm of the networks). The scan must reach about there.
+    """
+    distances, neighbours = cKDTree(data["X_train"]).query(data["X_train"], k=11)
+    distances, neighbours = distances[:, 1:], neighbours[:, 1:]       # the nearest "neighbour" is the point itself
+    y = data["noisy_train"]
+    slopes = np.abs(y[neighbours] - y[:, None]) / distances
+    print("L_true = %.4f, peak = %.4f, noise rms / peak = %.3f" % (L_TRUE, PEAK, np.std(data["noise_train"]) / PEAK))
+    print("Fitting every noisy point exactly needs L = %.0f L_true (median over the points %.1f L_true)"
+          % (slopes.max() / L_TRUE, np.median(slopes.max(axis=1)) / L_TRUE))
+
+
+def radial_point_spectrum(X, values):
+    """
+    The radial spectrum of values that only exist at the random points X, shape (N, 2): the white noise. The same
+    modes and scaling as radial_spectrum in Toy_nd_utils, but the FFT needs a grid, so the Fourier sum is written out,
+    for the modes up to K_MAX_SHOWN. White noise gives every mode about rms / sqrt(N), and a ring of radius |k| holds
+    more modes the larger |k| is, so its radial spectrum grows slowly with |k|.
+    """
+    dk = 2 * np.pi / LENGTH                              # the spacing of the modes, as on the grid
+    m_max = int(np.ceil(K_MAX_SHOWN / dk)) + 1           # the rings up to m_max are complete, the ones beyond are not shown
+    m_values = np.arange(-m_max, m_max + 1)
+    power = np.zeros(int(np.ceil(np.sqrt(2) * m_max)) + 2)
+    for m_x in m_values:                                 # one column of modes at a time, to keep the memory small
+        modes = np.stack([np.full(len(m_values), m_x), m_values], axis=1)
+        phases = X @ (dk * modes).T                      # k . x for every point and mode, shape (N, modes)
+        coefficients = np.abs(values @ np.exp(-1j * phases)) / len(values)
+        rings = np.rint(np.linalg.norm(modes, axis=1)).astype(int)
+        power = power + np.bincount(rings, weights=coefficients ** 2, minlength=len(power))
+    amplitude = np.sqrt(2 * power)
+    amplitude[0] = np.sqrt(power[0])                     # no factor 2 for k = 0, as in radial_spectrum
+    return dk * np.arange(len(power)), amplitude
+
+
+def data_spectra(data):
+    """The radial spectra of the clean Gaussian (on the grid) and of the noise (at the training points)."""
+    k_grid, clean_spectrum = radial_spectrum(data["axes"], data["clean_grid"])
+    k_points, noise_spectrum = radial_point_spectrum(data["X_train"], data["noise_train"])
+    return k_grid, clean_spectrum, k_points, noise_spectrum
+
+#======= L-SCAN =======
+def L_scan(L_ratio, L_true, data, seeds):
+    """
+    Trains a Lipschitz network for every L = L_ratio * L_true and seed, and the unconstrained network for every seed,
+    on the noisy training points until converged, and evaluates them on the grid and at the training points (where
+    the noise is). Returns a dictionary with
+        grid, train: the Lipschitz networks on the grid, shape (seeds, L values, N_GRID, N_GRID), and at the training
+            points, shape (seeds, L values, N_TRAIN),
+        histories[seed][L]: their training histories (step, loss, MSE to the clean Gaussian, learning rate),
+        unconstrained_grid, unconstrained_train, unconstrained_histories: the same for the unconstrained network.
+    """
+    L_arr = L_ratio * L_true
+    jobs = []
+    for L in L_arr:
+        for seed in seeds:
+            job = {"kind": "lipschitz", "seed": seed,
+                   "model_kwargs": {"input_dim": DIM, "hidden_dim": HIDDEN_DIM, "output_dim": 1, "n_groups": N_GROUPS,
+                                    "depth": DEPTH, "lipschitz_bound": L, "input_norm": INPUT_NORM}}
+            jobs.append(job)
+    for seed in seeds:   # the unconstrained network: how much of the noise a network copies without a slope limit
+        job = {"kind": "unconstrained", "seed": seed,
+               "model_kwargs": {"input_dim": DIM, "hidden_dim": HIDDEN_DIM, "output_dim": 1, "depth": DEPTH}}
+        jobs.append(job)
+
+    # The same data and training settings for every network. Evaluated on the grid, then at the training points
+    n_grid_points = N_GRID ** DIM
+    x_eval = np.concatenate([data["X_grid"].reshape(-1, DIM), data["X_train"]])
+    for job in jobs:
+        job["x"] = data["X_train"]
+        job["y"] = data["noisy_train"]
+        job["y_clean"] = data["clean_train"]               # to record the MSE to the clean Gaussian during training
+        job["x_eval"] = x_eval
+        job["lr"] = LEARNING_RATE
+        job["until_converged"] = True
+        job["convergence"] = CONVERGENCE
+        job["device"] = DEVICE
+
+    print("Training %d networks until converged on the %s" % (len(jobs), DEVICE))
+    start = time.time()
+    results = train_many(jobs, n_workers=N_WORKERS)     # in the same order as the jobs
+    print("Trained in %.1f min" % ((time.time() - start) / 60))
+
+    n_L = len(L_ratio)
+    n_seeds = len(seeds)
+    networks = {}
+    networks["grid"] = np.zeros((n_seeds, n_L, N_GRID, N_GRID))
+    networks["train"] = np.zeros((n_seeds, n_L, N_TRAIN))
+    networks["histories"] = [[None] * n_L for seed in seeds]
+    for j in range(n_L):
+        for i in range(n_seeds):
+            result = results[j * n_seeds + i]     # the jobs were made with the L loop outside and the seed loop inside
+            networks["grid"][i, j] = result["prediction"][:n_grid_points].reshape(N_GRID, N_GRID)
+            networks["train"][i, j] = result["prediction"][n_grid_points:]
+            networks["histories"][i][j] = result["history"]
+
+    networks["unconstrained_grid"] = np.zeros((n_seeds, N_GRID, N_GRID))
+    networks["unconstrained_train"] = np.zeros((n_seeds, N_TRAIN))
+    networks["unconstrained_histories"] = [None] * n_seeds
+    for i in range(n_seeds):
+        result = results[n_L * n_seeds + i]       # after all the Lipschitz networks
+        networks["unconstrained_grid"][i] = result["prediction"][:n_grid_points].reshape(N_GRID, N_GRID)
+        networks["unconstrained_train"][i] = result["prediction"][n_grid_points:]
+        networks["unconstrained_histories"][i] = result["history"]
+    return networks
+
+
+def same_array(a, b):
+    """
+    True if a and b have the same shape and the same values up to rounding. Not exact equality: the networks may be
+    trained on another computer (the cluster), which can round the last digit differently.
+    """
+    return a.shape == b.shape and np.allclose(a, b)
+
+
+def saved_or_trained_networks(data):
+    """
+    The networks of the L scan. Loaded from NETWORKS_FILE if they were trained on the same data, L values and
+    convergence settings as now, otherwise trained again and saved together with those.
+    """
+    if LOAD_SAVED and os.path.exists(NETWORKS_FILE):
+        saved = load_results(NETWORKS_FILE)
+        same_data = same_array(saved["X_train"], data["X_train"]) and same_array(saved["noisy_train"], data["noisy_train"])
+        same_L = same_array(saved["L_ratios"], L_RATIOS) and saved["seeds"] == SEEDS
+        same_training = saved["convergence"] == CONVERGENCE
+        if same_data and same_L and same_training:
+            return saved["networks"]
+        print("The saved networks used other data, L values or settings: training again")
+
+    networks = L_scan(L_RATIOS, L_TRUE, data, SEEDS)
+    save_results({"X_train": data["X_train"], "noisy_train": data["noisy_train"], "L_ratios": L_RATIOS,
+                  "seeds": SEEDS, "convergence": CONVERGENCE, "networks": networks}, NETWORKS_FILE)
+    return networks
+
+#======= MEASURES =======
+def measures(prediction_grid, prediction_train, data):
+    """
+    The measures of one fit: MSE and MAE to the clean Gaussian and the width at half maximum relative to the true
+    width, on the grid (as in Sine_noise.py), and the share of the noise removed in %, at the training points: the
+    white noise only exists there (see noise_removed in Toy_utils: kept = copied^2, removed = 1 - kept).
+    """
+    error = prediction_grid - data["clean_grid"]
+    fwhm_true = fwhm_equivalent(data["clean_grid"], data["axes"])
+    return {"MSE": np.mean(error ** 2),
+            "MAE": np.mean(np.abs(error)),
+            "FWHM": fwhm_equivalent(prediction_grid, data["axes"]) / fwhm_true,
+            "removed": 100 * noise_removed(prediction_train, data["clean_train"], data["noise_train"])}
+
+
+def network_measures(data, networks):
+    """The measures of every network: lipschitz[name] of shape (seeds, L values) and unconstrained[name] of shape (seeds,)."""
+    n_seeds, n_L = networks["grid"].shape[:2]
+    lipschitz = {}
+    unconstrained = {}
+    for name in MEASURES:
+        lipschitz[name] = np.zeros((n_seeds, n_L))
+        unconstrained[name] = np.zeros(n_seeds)
+    for i in range(n_seeds):
+        for j in range(n_L):
+            for name, value in measures(networks["grid"][i, j], networks["train"][i, j], data).items():
+                lipschitz[name][i, j] = value
+        for name, value in measures(networks["unconstrained_grid"][i], networks["unconstrained_train"][i], data).items():
+            unconstrained[name][i] = value
+    return lipschitz, unconstrained
+
+#======= PLOTS =======
+def format_spectrum_axes(ax):
+    """The shared format of the spectra: logarithmic amplitude, as in Sine_noise.py."""
+    ax.set_yscale("log")
+    ax.set_ylim(1e-7, 1e-1)
+    ax.set_yticks([1e-6, 1e-4, 1e-2])          # no tick labels at the edges, so they do not run into the next row
+    ax.set_xlim(0, K_MAX_SHOWN)
+    ax.set_ylabel("Amplitude")
+
+
+def plot_data(data, spectra, file_name):
+    """
+    The data, as in Sine_noise.py: the clean Gaussian on the grid, and the noise and the noisy Gaussian at the
+    training points (left), with their radial spectra (right). The spectrum of the noisy data is the noise (grey)
+    plus the clean Gaussian (dashed): the two parts are independent, and the Fourier sum over random points of the
+    Gaussian itself has a background from the random positions of about the size of the noise, which would hide it.
+    """
+    k_grid, clean_spectrum, k_points, noise_spectrum = spectra
+    X = data["X_train"]
+    extent = [-HALF_WIDTH, HALF_WIDTH, -HALF_WIDTH, HALF_WIDTH]
+    noise_limit = np.abs(data["noise_train"]).max()                    # a colour scale symmetric around zero
+    with plt.rc_context(REPORT_STYLE):
+        # wspace: room between the colour bars of the maps and the axis labels of the spectra
+        fig, axs = plt.subplots(3, 2, figsize=(6.3, 7.5), sharex="col", gridspec_kw=dict(hspace=0.15, wspace=0.95))
+        images = [axs[0, 0].imshow(data["clean_grid"].T, origin="lower", extent=extent, cmap="viridis"),   # .T: imshow wants (x_2, x_1)
+                  axs[1, 0].scatter(X[:, 0], X[:, 1], c=data["noise_train"], s=1, linewidths=0, cmap="RdBu_r",
+                                    vmin=-noise_limit, vmax=noise_limit, rasterized=True),
+                  axs[2, 0].scatter(X[:, 0], X[:, 1], c=data["noisy_train"], s=1, linewidths=0, cmap="viridis",
+                                    rasterized=True)]
+        for image, ax, label in zip(images, axs[:, 0], [r"$f$", r"$n$", r"$f + n$"]):
+            fig.colorbar(image, ax=ax, label=label)
+            ax.set_xlim(-HALF_WIDTH, HALF_WIDTH)
+            ax.set_ylim(-HALF_WIDTH, HALF_WIDTH)
+            ax.set_aspect("equal")
+            ax.set_xticks([-4, 0, 4])
+            ax.set_yticks([-4, 0, 4])
+            ax.set_ylabel(r"$x_2$")
+        axs[2, 0].set_xlabel(r"$x_1$")
+
+        axs[0, 1].plot(k_grid, clean_spectrum, color=C_TRUE, lw=1.2)
+        axs[1, 1].plot(k_points, noise_spectrum, color=C_NOISE, lw=1.0)
+        axs[2, 1].plot(k_points, noise_spectrum, color=C_DATA, lw=1.0)
+        axs[2, 1].plot(k_grid, clean_spectrum, color=C_TRUE, lw=1.2, ls="--")
+        for ax in axs[:, 1]:
+            format_spectrum_axes(ax)
+        axs[2, 1].set_xlabel(r"$|k|$")
+        fig.savefig(f"{PLOT_DIR}/{file_name}")
+        plt.close(fig)
+
+
+def plot_fits_and_spectra(data, spectra, L_ratios, networks, file_name):
+    """
+    One row per network (the L in L_RATIOS_SHOW, then the unconstrained network), as in Sine_noise.py. Left: the cut
+    through the peak along x_1 (at x_2 = 0) of the clean Gaussian (dashed) and the fits, one line per seed, with the
+    noisy training points close to the cut (|x_2| < STRIP_HALF_WIDTH). Right: the radial spectra of the fits on the
+    whole grid, with the spectrum of the noise (grey) and of the clean Gaussian (dashed). A fit that copies the noise
+    reaches the grey level at large |k|.
+    """
+    k_grid, clean_spectrum, k_points, noise_spectrum = spectra
+    x = data["axes"][0]
+    clean_cut = central_line(data["clean_grid"])         # central_line: the values along x_1 at x_2 = 0
+    near_cut = np.abs(data["X_train"][:, 1]) < STRIP_HALF_WIDTH
+    rows = []
+    shown = []                                           # the places in the scan already shown, so no L appears twice
+    for ratio in L_RATIOS_SHOW:
+        j = np.argmin(np.abs(np.log(L_ratios / ratio)))  # the nearest L in the scan, on the log scale of the scan
+        if j in shown:
+            continue
+        shown.append(j)
+        rows.append((rf"${L_ratios[j]:.2g}\,L_\mathrm{{true}}$", networks["grid"][:, j]))
+    rows.append(("Unconstr.", networks["unconstrained_grid"]))
+
+    with plt.rc_context(REPORT_STYLE):
+        fig, axs = plt.subplots(len(rows), 2, figsize=(6.3, 1.7 * len(rows)), sharex="col",
+                                gridspec_kw=dict(hspace=0.12, wspace=0.45))
+        for (name, predictions), ax_fit, ax_spectrum in zip(rows, axs[:, 0], axs[:, 1]):
+            ax_fit.plot(data["X_train"][near_cut, 0], data["noisy_train"][near_cut], ".", color="lightgrey", markersize=3)
+            ax_fit.plot(x, clean_cut, color=C_TRUE, lw=1.0, ls="--")
+            for prediction in predictions:
+                ax_fit.plot(x, central_line(prediction), color=C_NET, alpha=0.7, lw=1.0)
+            ax_fit.set_ylabel(name)
+
+            ax_spectrum.plot(k_points, noise_spectrum, color="lightgrey", lw=0.8)
+            ax_spectrum.plot(k_grid, clean_spectrum, color=C_TRUE, lw=1.0, ls="--")
+            for prediction in predictions:
+                ax_spectrum.plot(k_grid, radial_spectrum(data["axes"], prediction)[1], color=C_NET, alpha=0.7, lw=0.8)
+            format_spectrum_axes(ax_spectrum)
+
+        axs[-1, 0].set_xlabel(r"$x_1$ ($x_2 = 0$)")
+        axs[-1, 1].set_xlabel(r"$|k|$")
+        fig.align_ylabels(axs[:, 0])
+        fig.align_ylabels(axs[:, 1])
+        handles = [plt.Line2D([], [], color="lightgrey", marker=".", markersize=6, ls="none",
+                              label=rf"Noisy points, $|x_2| < {STRIP_HALF_WIDTH:g}$"),
+                   plt.Line2D([], [], color="lightgrey", lw=0.8, label="Noise spectrum"),
+                   plt.Line2D([], [], color=C_TRUE, lw=1.0, ls="--", label="Clean Gaussian"),
+                   plt.Line2D([], [], color=C_NET, lw=1.0, label="Network (one line per seed)")]
+        fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, 0.9), ncol=2, frameon=False)
+        fig.savefig(f"{PLOT_DIR}/{file_name}")
+        plt.close(fig)
+
+
+def plot_scan(name, L_ratios, lipschitz, unconstrained, noisy):
+    """
+    One measure against L / L_true, as in Sine_noise.py: the networks (mean over seeds, the spread min to max as error
+    bars), the unconstrained network (dashed, its spread as a band) and the noisy data itself (dotted, if noisy[name]
+    is not None). L_true is marked.
+    """
+    y_label, file_name, log_y = MEASURES[name]
+    values = lipschitz[name]
+    reference = unconstrained[name]
+    mean = values.mean(axis=0)
+    spread = [mean - values.min(axis=0), values.max(axis=0) - mean]
+    with plt.rc_context(REPORT_STYLE), plt.rc_context({"savefig.bbox": "standard"}):
+        fig, ax = plt.subplots(figsize=SCAN_SIZE)
+        fig.subplots_adjust(**SCAN_MARGINS)
+        handles = [ax.errorbar(L_ratios, mean, yerr=spread, fmt="o", color=C_NET, markersize=3.5, lw=1.0, capsize=2,
+                               label="Networks"),
+                   ax.axhline(reference.mean(), color=C_REF, lw=1.2, ls="--", label="Unconstrained")]
+        ax.axhspan(reference.min(), reference.max(), color=C_REF, alpha=0.3, lw=0)
+        if noisy[name] is not None:
+            handles.append(ax.axhline(noisy[name], color=C_TRUE, lw=0.8, ls=":", label="Noisy data"))
+        ax.axvline(1.0, color=C_MUTED, lw=0.8, ls="--")             # L_true
+        ax.set_xscale("log")
+        if log_y:
+            ax.set_yscale("log")
+        if name == "MAE":
+            ax.yaxis.set_major_locator(plt.FixedLocator(MAE_Y_TICKS))
+            ax.yaxis.set_major_formatter(plt.FormatStrFormatter("%g"))   # 0.005 instead of 5x10^-3
+            ax.yaxis.set_minor_formatter(plt.NullFormatter())            # minor ticks stay, without labels
+        if name == "FWHM":
+            ax.axhline(1.0, color=C_MUTED, lw=0.8, ls="--")             # the true width
+            ax.yaxis.set_major_formatter(plt.FormatStrFormatter("%g"))   # 1, 2, 3 instead of 10^0, 2x10^0
+            ax.yaxis.set_minor_formatter(plt.FormatStrFormatter("%g"))
+        ax.set_xlabel(r"$L / L_\mathrm{true}$")
+        ax.set_ylabel(y_label)
+        ax.legend(handles=handles, **SCAN_LEGEND)
+        fig.savefig(f"{PLOT_DIR}/{file_name}")
+        plt.close(fig)
+
+#======= MAIN =======
+def main():
+    data = make_data()
+    check_noise(data)
+    spectra = data_spectra(data)
+    plot_data(data, spectra, "white_noise_data.pdf")
+    networks = saved_or_trained_networks(data)
+
+    lipschitz, unconstrained = network_measures(data, networks)
+    # The noisy data itself, as a reference: its error to the clean Gaussian is the noise. It has no width on the grid
+    # (the noise only exists at the training points), and it keeps all of its noise (0 % removed): no line for those
+    noisy = {"MSE": np.mean(data["noise_train"] ** 2), "MAE": np.mean(np.abs(data["noise_train"])),
+             "FWHM": None, "removed": None}
+    plot_fits_and_spectra(data, spectra, L_RATIOS, networks, "white_noise_fits_and_spectra.pdf")
+    for name in MEASURES:
+        plot_scan(name, L_RATIOS, lipschitz, unconstrained, noisy)
+    return
+
+# The networks are trained in parallel processes, which on macOS start a fresh Python that imports this file.
+# The guard makes sure only the original process runs main().
+if __name__ == "__main__":
+    main()

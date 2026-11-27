@@ -1,6 +1,7 @@
 # Utility functions for the toy example notebook
 import os
 import pickle
+import sys
 import time
 import torch
 import torch.nn as nn
@@ -235,18 +236,10 @@ def noise_removed(prediction, clean, noise):
 
 
 ###### PLOTTING (report format) ######
-# One style for all report figures: the same text size everywhere, a closed black frame, no grid, no legend box
-REPORT_STYLE = {
-    "font.size": 12, "axes.labelsize": 12, "xtick.labelsize": 12, "ytick.labelsize": 12, "legend.fontsize": 12,
-    "axes.spines.top": True, "axes.spines.right": True, "axes.edgecolor": "black",
-    "xtick.color": "black", "ytick.color": "black",
-    "axes.grid": False, "axes.axisbelow": True,
-    "legend.frameon": False, "legend.handlelength": 1.6, "figure.dpi": 150, "savefig.bbox": "tight",
-    # Embed the text as TrueType fonts. The default (Type 3) is drawn blurry or jagged by many PDF viewers
-    "pdf.fonttype": 42,
-    # Resolution of the images inside the PDFs (the 2D maps), the lines and text stay vector graphics
-    "savefig.dpi": 300,
-}
+# The report style lives in Utils/plot_style.py, shared with the simulated-data studies. Imported here so that the
+# toy scripts can keep writing "from Toy_utils import REPORT_STYLE".
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Utils"))
+from plot_style import REPORT_STYLE
 
 
 
