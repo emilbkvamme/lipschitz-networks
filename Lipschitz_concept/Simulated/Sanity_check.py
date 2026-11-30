@@ -10,14 +10,17 @@
     #    must be the same number in every event. This only holds if the target belongs to the momenta of its own row.
     # 4. The pT + angles transform: finite, the range of every column, and transformed back to Cartesian it must give
     #    the original momenta.
-    # 5. The preparation of the scan for both bases: drop constant columns, split, standardize, and the Lipschitz
+    # 4c. The invariant bases (s, t) and (log(-t), log(-u)): the target is a function of (s, t) only, the analytic
+    #    gradient matches finite differences, and the exact L of the target (on the events and on the whole region).
+    # 5. The preparation of the scan for every basis: drop constant columns, split, standardize, and the Lipschitz
     #    estimate on a subsample.
 
 # ======== IMPORTS ============#
 import os
 import numpy as np
 from Simulation_utils import (get_simulated_data, cartesian_to_pt_angles, cartesian_to_logpt_angles,
-                              logpt_angles_columns, drop_constant_columns, split_sim_data, standardize,
+                              logpt_angles_columns, cartesian_to_st, cartesian_to_log_tu, target_gradient_st,
+                              exact_target_slopes, exact_lipschitz_constant, drop_constant_columns, split_sim_data, standardize,
                               lipschitz_bound_estimate_of_data)
 
 # ======== SETTINGS ============#
@@ -154,12 +157,54 @@ for polar in ("rapidity", "cos_theta"):
                f"{largest_difference:.1e} GeV)", largest_difference < 1e-6)
 
 
+# ======== 4c. THE INVARIANT BASES (s, t) AND (log(-t), log(-u)) ============#
+print("4c. The invariant bases and the exact slope of the target")
+st = cartesian_to_st(data)
+log_tu = cartesian_to_log_tu(data)
+s_, t_ = st[:, 0], st[:, 1]
+u_ = M_Z**2 - s_ - t_
+report("st: shape (events, 2), no nan or inf", st.shape == (data.shape[0], 2) and np.all(np.isfinite(st)))
+report("log_tu: shape (events, 2), no nan or inf (t < 0 and u < 0 in every event)",
+       log_tu.shape == (data.shape[0], 2) and np.all(np.isfinite(log_tu)))
+report("log_tu: -exp(log(-u)) = m_Z^2 - s - t (largest difference relative to |u| "
+       f"{np.abs(-np.exp(log_tu[:, 1]) / u_ - 1).max():.1e})", np.allclose(-np.exp(log_tu[:, 1]), u_, rtol=1e-4))
+formula_st = (t_**2 + u_**2 + 2 * s_ * M_Z**2) / (t_ * u_)
+ratio_st = target / formula_st
+report(f"st: |M|^2 is a function of (s, t) only: target / formula(s, t) is constant (relative spread "
+       f"{ratio_st.std() / ratio_st.mean():.1e})", ratio_st.std() / ratio_st.mean() < TOLERANCE_REL)
+# The analytic gradient against central finite differences of log10 |M|^2(s, t), on a few hundred events
+def log10_formula(s, t):
+    u = M_Z**2 - s - t
+    return np.log10((t**2 + u**2 + 2 * s * M_Z**2) / (t * u))
+few = slice(0, 500)
+ds, dt = target_gradient_st(s_[few], t_[few])
+h_s, h_t = 1e-6 * s_[few], 1e-6 * np.abs(u_[few]) # small against s, and against the smallest scale, |u|
+fd_s = (log10_formula(s_[few] + h_s, t_[few]) - log10_formula(s_[few] - h_s, t_[few])) / (2 * h_s)
+fd_t = (log10_formula(s_[few], t_[few] + h_t) - log10_formula(s_[few], t_[few] - h_t)) / (2 * h_t)
+scale = np.hypot(ds, dt)
+largest = max(np.abs(ds - fd_s).max(), np.abs(dt - fd_t).max()) / scale.min()
+report(f"st: the analytic gradient of log10 |M|^2 matches finite differences (largest difference relative to "
+       f"|grad| {largest:.1e})", largest < 1e-4)
+for basis, inputs in [("st", st), ("log_tu", log_tu)]:
+    slopes = exact_target_slopes(basis, inputs)
+    L_events, L_region = exact_lipschitz_constant(basis, inputs)
+    report(f"{basis}: exact L (physical units) {L_events:.4g} on the events <= {L_region:.4g} on the region "
+           f"(median slope {np.median(slopes):.3g})", np.isfinite(L_events) and L_events <= L_region * (1 + 1e-3))
+# Near the u pole (|u| << s) log10 |M|^2 ~ -log10(-u), so |grad_(s,t)| -> sqrt(2) / (ln 10 |u|): the exact L in
+# (s, t) is about sqrt(2) / (ln 10 pT_cut^2), since |u| >= pT^2 there (pT^2 = t u / s and |t| < s)
+pt_cut = np.floor(np.sqrt((t_ * u_ / s_).min()))
+L_pole = np.sqrt(2) / (np.log(10) * pt_cut**2)
+report(f"st: exact L on the region is close to sqrt(2) / (ln 10 pT_cut^2) = {L_pole:.4g} GeV^-2 "
+       f"(pT_cut = {pt_cut:.0f} GeV)", abs(exact_lipschitz_constant("st", st)[1] / L_pole - 1) < 0.05)
+
+
 # ======== 5. THE PREPARATION OF THE SCAN, FOR ALL BASES ============#
 print("5. The preparation of the scan")
 log_target = np.log10(target)
 for basis, inputs in [("Cartesian", data), ("pT + angles", pt_angles),
                       ("log pT + cos/sin phi + y", logpt_bases["rapidity"]),
-                      ("log pT + cos/sin phi + cos theta", logpt_bases["cos_theta"])]:
+                      ("log pT + cos/sin phi + cos theta", logpt_bases["cos_theta"]),
+                      ("(s, t)", st), ("(log(-t), log(-u))", log_tu)]:
     inputs = drop_constant_columns(inputs)
     train_data, val_data, test_data = split_sim_data(inputs, log_target)
     train_data, val_data, test_data = standardize(train_data, val_data, test_data)

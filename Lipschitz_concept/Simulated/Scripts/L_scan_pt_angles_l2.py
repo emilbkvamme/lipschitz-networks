@@ -16,7 +16,7 @@
 
 # RUN (from the Scripts folder):  python L_scan_pt_angles_l2.py           the full scan
 #                                 python L_scan_pt_angles_l2.py --quick   a test of a few minutes: 2 L values, 1 seed, 2 epochs
-#                                 --basis pt_angles | logpt_cossin (default) | logpt_cossin_costheta   the input basis
+#                                 --basis pt_angles | logpt_cossin (default) | logpt_cossin_costheta | st | log_tu   the input basis
 
 # ======== IMPORTS ============#
 import os
@@ -26,7 +26,8 @@ import numpy as np
 # The functions for the data, the scan and the plots are in Simulation_utils.py (in the Simulated folder, one up),
 # shared by all the tests on the simulated data. Importing it also sets the plot style of the report.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from Simulation_utils import (max_cores_from_argv, limit_cores, int_from_argv, scaled_lr, get_simulated_data, BASES, basis_from_argv,
+from Simulation_utils import (EXACT_BASES, print_exact_lipschitz,
+                              max_cores_from_argv, limit_cores, int_from_argv, scaled_lr, get_simulated_data, BASES, basis_from_argv,
                               drop_constant_columns, split_sim_data, standardize, lipschitz_bound_estimate_of_data,
                               L_scan_all_seeds, collect, plot_scan, plot_training_losses, plot_selected_fits,
                               plot_predictions)
@@ -35,6 +36,8 @@ from Simulation_utils import (max_cores_from_argv, limit_cores, int_from_argv, s
 #   logpt_cossin (default): log pT, (cos phi, sin phi) in [-1, 1], rapidity y
 #   logpt_cossin_costheta:  the same with cos(theta) in [-1, 1] instead of y
 #   pt_angles:              pT, phi in [-pi, pi], y (the basis of the earlier runs)
+#   st:                     the invariants (s, t) in GeV^2: |M|^2 depends only on these, its exact L is known
+#   log_tu:                 (log(-t), log(-u)): the same invariants on a log scale, both poles become straight lines
 BASIS = basis_from_argv(default="logpt_cossin")
 # The name of the plot and result folders of this test. The pt_angles basis keeps the folder of the earlier runs.
 TEST_NAME = "L_scan_pt_angles_l2" if BASIS == "pt_angles" else f"L_scan_{BASIS}_l2"
@@ -89,18 +92,23 @@ def main():
     # TRANSFORMATION OF DATA
     # |M|^2 runs from 0.17 to 700, so the networks learn log10 |M|^2
     log_target = np.log10(target)
-    data = BASES[BASIS](data) # 16 -> 10 (pt_angles) or 12 input variables (see Sanity_check.py for the checks)
+    data = BASES[BASIS](data) # 16 -> 10 (pt_angles), 12 (logpt_*) or 2 (st, log_tu) input variables (see Sanity_check.py for the checks)
     data = drop_constant_columns(data)  # No constant columns in this basis, but a constant column would give std = 0
                                         # and nan in standardize
 
     # TRAIN-VALIDATION-TEST SPLIT, then standardized inputs
     train_data, val_data, test_data = split_sim_data(data, log_target)
+    input_std = train_data[0].std(dim=0).numpy() # the std standardize divides by: for the exact L below
     train_data, val_data, test_data = standardize(train_data, val_data, test_data)
 
     # L OF THE DATA, and the L values of the scan
     L_data = lipschitz_bound_estimate_of_data(train_data[0], train_data[1], norm=2, max_cores=MAX_CORES) # p = 2: the l2 distance, as the networks
     L_arr = L_RATIOS * L_data
     print(f"L_data = {L_data:.3f} (l2), scanning L = {np.round(L_arr, 3)}")
+    if BASIS in EXACT_BASES:
+        # The exact L of the target, from the analytic |M|^2, in the same standardized units as L_data. Over the events
+        # (all of them, float64), and over the whole phase space region between the smallest and largest s
+        print_exact_lipschitz(BASIS, data, input_std, L_data)
 
     # TRAINING AND EVALUATION OF NETWORKS
     # The settings both models take. The output starts at the mean training target, which makes the Lipschitz

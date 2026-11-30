@@ -28,7 +28,8 @@ import torch
 
 # The functions for the data, the training and the plots are in Simulation_utils.py (in the Simulated folder, one up)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from Simulation_utils import (max_cores_from_argv, limit_cores, int_from_argv, scaled_lr, get_simulated_data, BASES, basis_from_argv,
+from Simulation_utils import (EXACT_BASES, print_exact_lipschitz,
+                              max_cores_from_argv, limit_cores, int_from_argv, scaled_lr, get_simulated_data, BASES, basis_from_argv,
                               drop_constant_columns, split_sim_data, standardize, lipschitz_bound_estimate_of_data,
                               LipschitzModel, UnconstrainedModel, fit_many, used_slope, save_results, load_results,
                               save_figure, plt, PANEL_SIZE, C_UNCONSTRAINED, training_summary,
@@ -38,6 +39,8 @@ from Simulation_utils import (max_cores_from_argv, limit_cores, int_from_argv, s
 #   logpt_cossin (default): log pT, (cos phi, sin phi) in [-1, 1], rapidity y
 #   logpt_cossin_costheta:  the same with cos(theta) in [-1, 1] instead of y
 #   pt_angles:              pT, phi in [-pi, pi], y (the basis of the earlier runs)
+#   st:                     the invariants (s, t) in GeV^2: |M|^2 depends only on these, its exact L is known
+#   log_tu:                 (log(-t), log(-u)): the same invariants on a log scale, both poles become straight lines
 BASIS = basis_from_argv(default="logpt_cossin")
 # The name of the plot and result folders of this test. The pt_angles basis keeps the folder of the earlier runs.
 TEST_NAME = "Scaling_test" if BASIS == "pt_angles" else f"Scaling_test_{BASIS}"
@@ -374,7 +377,7 @@ def main():
 
     # TRANSFORMATION OF DATA, as in L_scan_pt_angles_l2.py
     log_target = np.log10(target)
-    data = BASES[BASIS](data) # 16 -> 10 (pt_angles) or 12 input variables
+    data = BASES[BASIS](data) # 16 -> 10 (pt_angles), 12 (logpt_*) or 2 (st, log_tu) input variables
     data = drop_constant_columns(data)
 
     # TRAIN-VALIDATION-TEST SPLIT of all events, then standardized inputs. The subsets are taken from these training and
@@ -382,12 +385,15 @@ def main():
     # Standardized with the mean and std of ALL training events, not of each subset: L is a slope in standardized units,
     # so one standardization keeps L the same quantity on every subset.
     train_data, val_data, test_data = split_sim_data(data, log_target)
+    input_std = train_data[0].std(dim=0).numpy() # the std standardize divides by: for the exact L below
     train_data, val_data, test_data = standardize(train_data, val_data, test_data)
 
     # L OF ALL TRAINING EVENTS: sets the bounds of the networks on every subset
     L_data_all = lipschitz_bound_estimate_of_data(train_data[0], train_data[1], norm=2, max_cores=MAX_CORES)
     L_arr = np.array(L_RATIOS) * L_data_all
     print(f"L_data of all training events = {L_data_all:.3f} (l2), bounds L = {np.round(L_arr, 3)}")
+    if BASIS in EXACT_BASES:
+        print_exact_lipschitz(BASIS, data, input_std, L_data_all) # the exact L of the target (see L_scan_pt_angles_l2.py)
 
     # TRAINING AND EVALUATION OF NETWORKS
     # output_bias_init is not here: it is the mean target of each training subset, set in scaling_one_seed

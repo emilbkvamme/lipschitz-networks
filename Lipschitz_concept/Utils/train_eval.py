@@ -4,6 +4,7 @@ import math
 import multiprocessing as mp
 import os
 import sys
+import time
 
 import torch
 import torch.nn as nn
@@ -316,9 +317,11 @@ def fit(model_cls, model_kwargs, trn_data, val_data, test_data, lr, num_epochs, 
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=lr_patience)
 
     history = {}
+    start_time = time.perf_counter()
     train_losses, val_losses = train(model, trn_loader, val_loader, optimizer, nn.MSELoss(), num_epochs, max_iter, device,
                                      train_eval_loader=trn_eval_loader, verbose=False, scheduler=scheduler,
                                      eval_every=eval_every, history=history)
+    train_seconds = time.perf_counter() - start_time # the training alone, for timings (not saved)
 
     if model_path is not None:
         save_model(model_path, model_cls, model_kwargs, model.state_dict(), settings=settings,
@@ -330,6 +333,7 @@ def fit(model_cls, model_kwargs, trn_data, val_data, test_data, lr, num_epochs, 
             "best_epoch": history["best_epoch"],   # the epoch whose weights the network ends with
             "predictions": predict(model, test_loader, device),
             "state_dict": model.state_dict(),
+            "train_seconds": train_seconds,
             "loaded": False}
 
 def _fit_worker(args):
