@@ -336,11 +336,15 @@ def main():
     RESULTS_DIR = os.path.join(SIM_DIR, "Results", TEST_NAME)      # the result files and the trained networks
 
     # PARAMETERS
-    FRACTIONS = [0.001, 0.01, 0.1, 0.5, 1]
+    # The fractions, seeds and bounds are the same as in Scaling_logu_logt.py (the Mandelstam basis), so the two bases
+    # can be compared point by point. The split and the subsets depend only on the number of events and the seed, so
+    # both bases also train on exactly the same events. Plot_scaling_test.py checks that the settings agree.
+    FRACTIONS = [0.001, 0.01, 0.1, 0.25, 0.5, 0.75, 1.0]
     SEEDS = [0, 1, 2, 3, 4] # A different subset and a different network start for every seed
-    # The bounds, as multiples of the L_data of ALL training events. From L_scan_pt_angles_l2: at 1 L_data the bound
-    # still limits the network (the MSE falls steeply up to 1.23 L_data), from about 1.5 L_data it no longer does.
-    L_RATIOS = [1.0, 2.0]
+    # The bounds, as multiples of the L_data of ALL training events of this basis: the same rule in every basis.
+    # 1.0: the data-informed bound itself. 1.27: the best network of the Mandelstam L scan. 2.0: a bound that no longer
+    # limits the network on the training events.
+    L_RATIOS = [1.0, 1.27, 2.0]
     # The most cores the run may use (networks trained at the same time). The Mac has 6 fast cores (the 2 slow ones
     # would hold up a round). Change it on the command line with --max-cores N.
     MAX_CORES = max_cores_from_argv(default=6)
@@ -400,6 +404,7 @@ def main():
     settings = dict(fractions=FRACTIONS, L_arr=[float(L) for L in L_arr], model_params=model_params,
                     training_params=training_params, input_norm=INPUT_NORM, train_version=TRAIN_VERSION,
                     eval_once_per_all_events_epoch=True)
+    
     all_results = [] # One list of networks per seed
     for seed in SEEDS:
         file_name = os.path.join(RESULTS_DIR, f"scaling{ending}_seed{seed}.pkl")
@@ -420,7 +425,7 @@ def main():
     # PLOTTING
     n_events = collect_scaling(all_results, "n_train", None)[0] # The number of training events of every fraction
     plot_vs_events(n_events, all_results, L_arr, L_RATIOS, "MSE", "MSE", PLOT_DIR, f"mse_vs_events{ending}.pdf")
-    plot_vs_events(n_events, all_results, L_arr, L_RATIOS, "MAE", "MAE", PLOT_DIR, f"mae_vs_events{ending}.pdf")
+    # The MAE plot is made by Plot_scaling_test.py from the saved results, in the same form as the Mandelstam basis
     plot_used_slope_vs_events(n_events, all_results, L_arr, L_RATIOS, L_data_all, PLOT_DIR,
                               f"used_slope_vs_events{ending}.pdf")
     # The test errors of the networks of every subset, one plot per subset. Seed 0, as the other plots of single networks
