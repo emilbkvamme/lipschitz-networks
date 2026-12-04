@@ -60,8 +60,10 @@ def split_sim_data(inputs, target, seed=0):
 
     return (X[train], y[train]), (X[val], y[val]), (X[test], y[test])
 
-def standardize(train_data, val_data, test_data):
+def standardize(train_data, val_data, test_data, return_mean_std=False):
     mean, std = train_data[0].mean(dim=0), train_data[0].std(dim=0)
+    if return_mean_std:
+        return [((X - mean) / std, y) for X, y in (train_data, val_data, test_data)], mean, std
     return [((X - mean) / std, y) for X, y in (train_data, val_data, test_data)]
 
 def cartesian_to_pt_angles(data):
@@ -133,6 +135,28 @@ def logpt_angles_columns(polar="rapidity"):
     return ["E_1", "E_2"] + [f"{name}_{particle}" for particle in ("Z", "g")
                              for name in ("E", "log_pT", "cos_phi", "sin_phi", along_beam)]
 
+
+def mandelstam_calculation(data):
+    """Calculatign the Mandelstam variables for the 2->2 process.
+    Input:
+        data: numpy array of shape (n_events, 16) from get_simulated_data, the four particles (q1, q2, Z, g) in cartesian coordinates (E, px, py, pz)
+    output:
+        s, t, u: numpy arrays of shape (n_events,), the Mandelstam variables for each event
+        invariant: numpy array of shape (n_events,), the invariant mass squared s + t + u for each event
+    """
+    # Calculating mandelstam variables
+    q1_kinematics = data[:, 0:4]
+    q2_kinematics = data[:, 4:8]
+    Z_kinematics = data[:, 8:12]
+    g_kinematics = data[:, 12:16]
+
+    # Mandelstam variables
+    s = (q1_kinematics[:, 0] + q2_kinematics[:, 0])**2 - np.sum((q1_kinematics[:, 1:] + q2_kinematics[:, 1:])**2, axis=1)
+    t = (q1_kinematics[:, 0] - Z_kinematics[:, 0])**2 - np.sum((q1_kinematics[:, 1:] - Z_kinematics[:, 1:])**2, axis=1)
+    u = (q1_kinematics[:, 0] - g_kinematics[:, 0])**2 - np.sum((q1_kinematics[:, 1:] - g_kinematics[:, 1:])**2, axis=1)
+
+    return s, t, u, s + t + u
+
 # The bases of the inputs the scripts can choose with --basis, as {name: function of the Cartesian data}
 BASES = {
     "pt_angles": cartesian_to_pt_angles,                                                    # pT, phi, y (10 columns)
@@ -148,7 +172,7 @@ def basis_from_argv(default, argv=None):
         raise ValueError(f"--basis {basis}: must be one of {list(BASES)}")
     return basis
 
-def lipschitz_bound_estimate_of_data(X, y, n_neighbours=10, norm=1, max_cores=None):
+def lipschitz_bound_estimate_of_data(X, y, n_neighbours=10, norm=2, max_cores=None):
     """ Calculating a lower limit of the Lipschitz constant of the data by calculating local slopes between local neighbourhoods of points in the data. The slopes are defined as |y_a - y_b| / ||x_a - x_b||_l between two events. The largest slope of each cluster is taken as a local Lipschitz constant. The complete Lipschitz constant of the underlying data is the L>=max(L_local)
     Inputs:
         X: torch tensor of shape (n_events, n_features)
@@ -319,6 +343,26 @@ def load_results(file_name):
     with open(file_name, "rb") as file:
         return pickle.load(file)
 
+def get_scan_data(results_dir, file_start, seeds):
+    """
+    Loads the saved results of an L scan, one file per seed: <results_dir>/<file_start>_seed<seed>.pkl.
+    Returns:
+        all_results: one list of networks per seed, as L_scan_all_seeds returns it (the Lipschitz networks in the order
+                     of the bounds, the unconstrained network last). Each network has its test predictions in
+                     result["predictions"], from the epoch with the best validation loss.
+        settings: the settings of the scan (L_arr, model_params, training_params, ...)
+    """
+    all_results = []
+    settings = None
+    for seed in seeds:
+        saved = load_results(os.path.join(results_dir, f"{file_start}_seed{seed}.pkl"))
+        # Every seed must come from the same scan, e.g. not half from an old and half from a new run
+        if settings is not None:
+            assert saved["settings"] == settings, f"Seed {seed} was saved with other settings than seed {seeds[0]}"
+        settings = saved["settings"]
+        all_results.append(saved["results"])
+    return all_results, settings
+
 def model_from_result(result, model_params, input_norm):
     """
     Rebuilds a trained network from one entry of a saved scan (the output of L_scan_sim_data), without training it.
@@ -331,6 +375,7 @@ def model_from_result(result, model_params, input_norm):
         model = LipschitzModel(**model_params, lipschitz_bound=float(result["L"]), input_norm=input_norm)
     model.load_state_dict(result["state_dict"])
     return model.eval()
+
 
 #======= DATA PLOTTING ===========
 # Every plot function takes plot_dir, the folder of one test (e.g. Plots/Cartesian), so the tests do not overwrite
@@ -365,8 +410,8 @@ def plot_scan(L_ratios, values, y_label, plot_dir, file_name, show_bound=False):
     ax.set_xlabel(r"$L / L_\mathrm{data}$")
     ax.set_ylabel(y_label)
     if show_bound:
-        # The networks follow the bound at small L and level off at large L, so the lower right corner stays free
-        ax.legend(frameon=False, loc="lower right")
+        # A Lipschitz network can not use more slope than its bound, so the corner above the bound line stays free
+        ax.legend(frameon=False, loc="upper left")
     else:
         ax.legend(frameon=False)
     save_figure(fig, plot_dir, file_name)
@@ -375,10 +420,11 @@ def eval_epochs(result):
     """The epoch (from 1) of every entry of result["val_losses"] (one per epoch for results saved before eval_epochs)."""
     return result.get("eval_epochs", list(range(1, len(result["val_losses"]) + 1)))
 
-def plot_training_losses(L_ratios, results, plot_dir, file_name):
+def plot_training_losses(L_ratios, results, plot_dir, file_name, log_x=False):
     """
     The validation loss per epoch of every network of one seed: the Lipschitz networks in shades of orange,
     from light (smallest L) to dark (largest L), the unconstrained network in grey.
+    log_x: the epochs on a logarithmic axis, which spreads out the first epochs, where the loss falls fastest.
     """
     shades = plt.cm.Oranges(np.linspace(0.4, 0.95, len(L_ratios)))
     fig, ax = plt.subplots(figsize=PANEL_SIZE)
@@ -390,9 +436,17 @@ def plot_training_losses(L_ratios, results, plot_dir, file_name):
     ax.plot(eval_epochs(results[-1]), results[-1]["val_losses"], color=C_UNCONSTRAINED,
             label="Unconstrained")
     ax.set_yscale("log")
+    if log_x:
+        ax.set_xscale("log")
+        ax.set_xticks([1, 10, 100])
+        ax.set_xticklabels(["1", "10", "100"]) # Plain numbers, not powers of 10
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Validation MSE")
-    ax.legend(frameon=False)
+    if log_x:
+        # On a log axis the curves fill the whole plot (the first epochs are spread out), so the legend goes below it
+        ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=2)
+    else:
+        ax.legend(frameon=False)
     save_figure(fig, plot_dir, file_name)
 
 def plot_selected_fits(L_ratios, results, y_test, plot_dir, file_name):
@@ -411,6 +465,7 @@ def plot_selected_fits(L_ratios, results, y_test, plot_dir, file_name):
     errors = results[-1]["predictions"][:, 0] - y_test[:, 0]
     ax.hist(errors, bins=bins, histtype="step", color=C_UNCONSTRAINED, label="Unconstrained")
     ax.set_yscale("log")
+    ax.set_xscale("log")
     ax.set_xlabel(r"Prediction $-$ truth ($\log_{10}|M|^2$)")
     ax.set_ylabel("Events")
     ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.3), ncol=2) # Below: the histograms fill the axes
